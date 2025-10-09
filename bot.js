@@ -1710,12 +1710,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
                         return interaction.editReply({
                             content: '🚫 You need Moderate Members permission to use this command.',
                         });
-                    }
-                                       case 'warnings':
-                        if (!Utils.hasPermission(interaction.member, PermissionFlagsBits.ModerateMembers)) {
-                            return interaction.editReply({
-                                content: '🚫 You need Moderate Members permission to use this command.',
-                            });
                         }
                         const warningsUser = interaction.options.getUser('user');
                         const userWarnings = guildData.warnings[warningsUser.id] || [];

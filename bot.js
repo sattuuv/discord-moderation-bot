@@ -83,6 +83,29 @@ class Utils {
         return member.permissions.has(permission);
     }
 
+    // Role-hierarchy gate for moderation actions. Returns an error string, or
+    // null when the action may proceed. targetMember may be null (e.g. banning
+    // a user who is not in the guild); targetId is then used for self/owner checks.
+    static moderationBlockReason(interaction, targetMember, targetId, action) {
+        const guild = interaction.guild;
+        const actor = interaction.member;
+        const id = targetId || targetMember?.id;
+        if (!id) return '❌ Could not identify the target user.';
+        if (id === interaction.user.id) return `🚫 You cannot ${action} yourself.`;
+        if (id === guild.members.me?.id) return `🚫 You cannot ${action} the bot.`;
+        if (id === guild.ownerId) return `🚫 You cannot ${action} the server owner.`;
+        if (!targetMember) return null; // not in guild: no roles to compare
+        const targetPos = targetMember.roles.highest.position;
+        if (actor.id !== guild.ownerId && actor.roles.highest.position <= targetPos) {
+            return `🚫 You cannot ${action} a member whose highest role is equal to or above yours.`;
+        }
+        const botPos = guild.members.me?.roles.highest.position ?? 0;
+        if (botPos <= targetPos) {
+            return `❌ I cannot ${action} that member: their highest role is equal to or above my highest role. Move my role up and retry.`;
+        }
+        return null;
+    }
+
     static async delay(ms) {
         return new Promise((resolve) => setTimeout(resolve, ms));
     }
@@ -120,11 +143,21 @@ class Database {
         }
     }
 
-    async acquireLock(guildId) {
+    // Run fn while holding the per-guild lock. The previous acquireLock()
+    // returned a "release" function from inside lock.acquire's callback, so
+    // async-lock released the lock as soon as that callback returned -- i.e.
+    // before any file I/O happened -- and the returned function only deleted
+    // a bookkeeping entry. Concurrent reads/writes were therefore unserialised
+    // and could clobber each other. Holding the lock around fn fixes that.
+    async withLock(guildId, fn) {
         const lockKey = `db_${guildId}`;
         return lock.acquire(lockKey, async () => {
             globalState.databaseLocks.set(lockKey, Date.now());
-            return () => globalState.databaseLocks.delete(lockKey);
+            try {
+                return await fn();
+            } finally {
+                globalState.databaseLocks.delete(lockKey);
+            }
         }, { timeout: 10000 });
     }
 
@@ -134,30 +167,27 @@ class Database {
             logger.warn(`Invalid guild ID: ${guildId}`);
             return this.getDefaultGuildData();
         }
-
         try {
-            const release = await this.acquireLock(guildId);
-            const filePath = path.join(this.dataPath, `${sanitizedId}.json`);
-            try {
-                const fileContent = await fs.readFile(filePath, 'utf8');
+            return await this.withLock(guildId, async () => {
+                const filePath = path.join(this.dataPath, `${sanitizedId}.json`);
+                let fileContent;
+                try {
+                    fileContent = await fs.readFile(filePath, 'utf8');
+                } catch (error) {
+                    if (error.code === 'ENOENT') return this.getDefaultGuildData();
+                    throw error;
+                }
                 if (!fileContent.trim()) {
                     logger.warn(`Empty guild data file for ${guildId}, using defaults`);
                     return this.getDefaultGuildData();
                 }
-                const data = JSON.parse(fileContent);
                 if (Buffer.byteLength(fileContent, 'utf8') > this.maxGuildDataSize) {
                     logger.warn(`Guild data for ${guildId} exceeds size limit, resetting to defaults`);
                     return this.getDefaultGuildData();
                 }
-                release();
+                const data = JSON.parse(fileContent);
                 return { ...this.getDefaultGuildData(), ...data };
-            } catch (error) {
-                if (error.code === 'ENOENT') {
-                    release();
-                    return this.getDefaultGuildData();
-                }
-                throw error;
-            }
+            });
         } catch (error) {
             logger.error(`Failed to read guild data for ${guildId}:`, error);
             await this.createBackup(guildId, error);
@@ -175,30 +205,33 @@ class Database {
             logger.error(`Invalid data for guild ${guildId}`);
             return false;
         }
-
         try {
-            const release = await this.acquireLock(guildId);
-            const filePath = path.join(this.dataPath, `${sanitizedId}.json`);
-            const dataToSave = { ...this.getDefaultGuildData(), ...data };
-            const jsonString = JSON.stringify(dataToSave, null, 2);
-            if (Buffer.byteLength(jsonString, 'utf8') > this.maxGuildDataSize) {
-                logger.error(`Guild data for ${guildId} exceeds size limit`);
-                return false;
-            }
-            const tempPath = `${filePath}.tmp`;
-            let retries = 3;
-            while (retries > 0) {
-                try {
-                    await fs.writeFile(tempPath, jsonString);
-                    await fs.rename(tempPath, filePath);
-                    release();
-                    return true;
-                } catch (error) {
-                    retries--;
-                    if (retries === 0) throw error;
-                    await Utils.delay(100);
+            return await this.withLock(guildId, async () => {
+                const filePath = path.join(this.dataPath, `${sanitizedId}.json`);
+                const dataToSave = { ...this.getDefaultGuildData(), ...data };
+                const jsonString = JSON.stringify(dataToSave, null, 2);
+                if (Buffer.byteLength(jsonString, 'utf8') > this.maxGuildDataSize) {
+                    logger.error(`Guild data for ${guildId} exceeds size limit`);
+                    return false;
                 }
-            }
+                // Unique temp name: a shared `${filePath}.tmp` lets two writers
+                // (or a crashed writer's leftover) corrupt each other's rename.
+                const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+                let retries = 3;
+                while (retries > 0) {
+                    try {
+                        await fs.writeFile(tempPath, jsonString);
+                        await fs.rename(tempPath, filePath);
+                        return true;
+                    } catch (error) {
+                        retries--;
+                        await fs.unlink(tempPath).catch(() => {});
+                        if (retries === 0) throw error;
+                        await Utils.delay(100);
+                    }
+                }
+                return false;
+            });
         } catch (error) {
             logger.error(`Failed to save guild data for ${guildId}:`, error);
             return false;
@@ -319,9 +352,31 @@ class Database {
             },
             channelRestrictions: {},
             serverLocked: false,
+            lockedChannels: {}, // channelId -> previous @everyone SendMessages (true/false/null)
             warnings: {},
         };
     }
+}
+
+// Channel lock/unlock that remembers the previous @everyone SendMessages
+// overwrite, so unlock restores it instead of always resetting to neutral
+// (which silently re-opened channels that were deliberately read-only, and
+// closed channels that were deliberately open).
+async function lockChannel(channel, guildData) {
+    guildData.lockedChannels = guildData.lockedChannels || {};
+    if (!(channel.id in guildData.lockedChannels)) {
+        const ow = channel.permissionOverwrites.cache.get(channel.guild.id);
+        guildData.lockedChannels[channel.id] = !ow ? null
+            : ow.deny.has(PermissionFlagsBits.SendMessages) ? false
+            : ow.allow.has(PermissionFlagsBits.SendMessages) ? true : null;
+    }
+    await channel.permissionOverwrites.edit(channel.guild.id, { SendMessages: false });
+}
+async function unlockChannel(channel, guildData) {
+    guildData.lockedChannels = guildData.lockedChannels || {};
+    const prev = channel.id in guildData.lockedChannels ? guildData.lockedChannels[channel.id] : null;
+    await channel.permissionOverwrites.edit(channel.guild.id, { SendMessages: prev });
+    delete guildData.lockedChannels[channel.id];
 }
 
 // Enhanced Anti-Spam
@@ -1292,6 +1347,7 @@ client.on(Events.MessageCreate, async (message) => {
             const userHeat = antiSpam.userHeat.get(message.author.id)?.heat || 0;
             if (userHeat > 15) {
                 try {
+                    if (!member.moderatable) throw new Error('Member is not moderatable (role hierarchy)');
                     await member.timeout(10 * 60 * 1000, 'Severe spam detected');
                     const muteMsg = await message.channel.send(`${message.author}, you have been muted for 10 minutes due to severe spam.`);
                     setTimeout(() => muteMsg.delete().catch(() => {}), 10000);
@@ -1362,6 +1418,7 @@ client.on(Events.GuildMemberAdd, async (member) => {
                 }
             } else if (raidResult.type === 'new_account' || raidResult.type === 'no_avatar') {
                 try {
+                    if (!member.kickable) throw new Error('Member is not kickable (role hierarchy)');
                     await member.kick(`Join gate violation: ${raidResult.type}`);
                     const adminChannel = member.guild.channels.cache.find((ch) => ch.name === 'admin-control');
                     if (adminChannel) {
@@ -1464,9 +1521,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
                     for (const [, channel] of channels) {
                         try {
                             if (channel.name !== 'admin-control') {
-                                await channel.permissionOverwrites.edit(interaction.guild.id, {
-                                    SendMessages: false,
-                                });
+                                await lockChannel(channel, guildData);
                                 lockedCount++;
                                 await Utils.delay(100);
                             }
@@ -1685,6 +1740,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
                         });
                     }
                     const warnUser = interaction.options.getUser('user');
+                    const warnMember = await interaction.guild.members.fetch(warnUser.id).catch(() => null);
+                    const warnBlock = Utils.moderationBlockReason(interaction, warnMember, warnUser.id, 'warn');
+                    if (warnBlock) return interaction.editReply({ content: warnBlock });
                     const warnReason = Utils.sanitizeInput(interaction.options.getString('reason'));
                     if (!guildData.warnings[warnUser.id]) guildData.warnings[warnUser.id] = [];
                     guildData.warnings[warnUser.id].push({
@@ -1767,6 +1825,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
                         if (!muteMember) {
                             return interaction.editReply({ content: '❌ User not found in the server!' });
                         }
+                        const muteBlock = Utils.moderationBlockReason(interaction, muteMember, muteUser.id, 'mute');
+                        if (muteBlock) return interaction.editReply({ content: muteBlock });
                         const durationString = interaction.options.getString('duration');
                         const muteReason = Utils.sanitizeInput(interaction.options.getString('reason') || 'No reason provided');
                         const durationMs = Utils.parseTime(durationString);
@@ -1803,6 +1863,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
                         if (!unmuteMember) {
                             return interaction.editReply({ content: '❌ User not found in the server!' });
                         }
+                        const unmuteBlock = Utils.moderationBlockReason(interaction, unmuteMember, unmuteUser.id, 'unmute');
+                        if (unmuteBlock) return interaction.editReply({ content: unmuteBlock });
                         await unmuteMember.timeout(null, 'Unmuted by moderator');
                         await interaction.editReply({
                             content: `✅ Unmuted ${unmuteUser.tag}.`,
@@ -1832,6 +1894,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
                         if (!kickMember) {
                             return interaction.editReply({ content: '❌ User not found in the server!' });
                         }
+                        const kickBlock = Utils.moderationBlockReason(interaction, kickMember, kickUser.id, 'kick');
+                        if (kickBlock) return interaction.editReply({ content: kickBlock });
                         const kickReason = Utils.sanitizeInput(interaction.options.getString('reason') || 'No reason provided');
                         await kickMember.kick(kickReason);
                         await interaction.editReply({
@@ -1859,6 +1923,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
                             });
                         }
                         const banUser = interaction.options.getUser('user');
+                        const banMember = await interaction.guild.members.fetch(banUser.id).catch(() => null);
+                        const banBlock = Utils.moderationBlockReason(interaction, banMember, banUser.id, 'ban');
+                        if (banBlock) return interaction.editReply({ content: banBlock });
                         const banReason = Utils.sanitizeInput(interaction.options.getString('reason') || 'No reason provided');
                         const deleteDays = interaction.options.getInteger('delete_days') || 0;
                         await interaction.guild.bans.create(banUser.id, { reason: banReason, deleteMessageDays: deleteDays });
@@ -1948,9 +2015,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
                                 return interaction.editReply({ content: '❌ Lockdown can only be applied to text channels!' });
                             }
                             try {
-                                await targetChannel.permissionOverwrites.edit(interaction.guild.id, {
-                                    SendMessages: action === 'lock' ? false : null,
-                                });
+                                if (action === 'lock') await lockChannel(targetChannel, guildData);
+                                else await unlockChannel(targetChannel, guildData);
                                 response = `✅ ${action === 'lock' ? 'Locked' : 'Unlocked'} ${targetChannel}.`;
                                 lockedCount = 1;
                             } catch (error) {
@@ -1962,9 +2028,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
                             const channels = interaction.guild.channels.cache.filter((ch) => ch.type === ChannelType.GuildText && ch.name !== 'admin-control');
                             for (const [, channel] of channels) {
                                 try {
-                                    await channel.permissionOverwrites.edit(interaction.guild.id, {
-                                        SendMessages: action === 'lockall' ? false : null,
-                                    });
+                                    if (action === 'lockall') await lockChannel(channel, guildData);
+                                    else await unlockChannel(channel, guildData);
                                     lockedCount++;
                                     await Utils.delay(100); // Prevent rate limiting
                                 } catch (error) {

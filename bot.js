@@ -518,9 +518,11 @@ class SmartAntiSpam {
 // Enhanced Content Filter
 class ContentFilter {
     constructor() {
-        this.compiledPattern = /(n[s5][f4][w\\\/]|p[o0]rn|[s5][e3][x\\\/])/gi;
+        // No /g flag: RegExp.test() with /g is stateful (lastIndex) and
+        // let every second identical badword/invite through.
+        this.compiledPattern = /\b(n[s5][f4][w\\\/]|p[o0]rn|[s5][e3][x\\\/])\b/i;
         this.urlPattern = /https?:\/\/[^\s]+/gi;
-        this.invitePattern = /discord\.gg\/[a-zA-Z0-9]+/gi;
+        this.invitePattern = /discord\.gg\/[a-zA-Z0-9]+/i;
     }
 
     analyzeContent(content, guildData, channel, member) {
@@ -539,13 +541,14 @@ class ContentFilter {
                         try {
                             const urlObj = new URL(url);
                             const domain = urlObj.hostname.toLowerCase();
-                            if (guildData.automod.contentFilter.links.blacklist?.includes(domain)) {
+                            const domainMatches = (list) => (list || []).some((d) => { const e = String(d).toLowerCase().replace(/^www\./, ''); return domain === e || domain.endsWith('.' + e); });
+                            if (domainMatches(guildData.automod.contentFilter.links.blacklist)) {
                                 violations.push({ type: 'blacklisted_link', url, domain });
                                 continue;
                             }
                             if (
                                 guildData.automod.contentFilter.links.whitelist?.length > 0 &&
-                                !guildData.automod.contentFilter.links.whitelist.includes(domain)
+                                !domainMatches(guildData.automod.contentFilter.links.whitelist)
                             ) {
                                 violations.push({ type: 'non_whitelisted_link', url, domain });
                             }
@@ -561,7 +564,8 @@ class ContentFilter {
                     violations.push({ type: 'badword', word: 'filtered content' });
                 } else {
                     for (const word of guildData.automod.contentFilter.badWords) {
-                        if (typeof word === 'string' && lowerContent.includes(word.toLowerCase())) {
+                        const esc = typeof word === 'string' ? word.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
+                        if (esc && new RegExp(`\\b${esc}\\b`).test(lowerContent)) {
                             violations.push({ type: 'badword', word });
                             break;
                         }

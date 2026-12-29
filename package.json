@@ -9,9 +9,7 @@
     "pm2:start": "pm2 start ecosystem.config.js",
     "pm2:restart": "pm2 restart discord-bot",
     "pm2:stop": "pm2 stop discord-bot",
-    "pm2:logs": "pm2 logs discord-bot",
-    "backup": "node scripts/backup.js",
-    "restore": "node scripts/restore.js"
+    "pm2:logs": "pm2 logs discord-bot"
   },
   "dependencies": {
     "discord.js": "^14.14.1",
